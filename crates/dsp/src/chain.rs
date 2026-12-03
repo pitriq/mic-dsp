@@ -7,7 +7,7 @@ use crate::meter::Meter;
 use crate::stages::compressor::Compressor;
 use crate::stages::deesser::Deesser;
 use crate::stages::denoise::{self, Denoise};
-use crate::stages::echo::{self, Echo, EchoStatus};
+use crate::stages::echo::{self, Echo, EchoCandidate, EchoStatus};
 use crate::stages::eq::Eq;
 use crate::stages::expander::Expander;
 use crate::stages::gain::Gain;
@@ -181,10 +181,13 @@ impl Chain {
     /// Starts a session, before the engine that runs it: [`EchoStatus::echo_level_db`] is
     /// measured anew. With `candidate`, a second saved state, the session starts as a trial
     /// of the canceller as it is against a second one loaded with it: both run until 2 s of
-    /// frames had far end in them or one is clearly ahead, the one that put out less stays,
-    /// and [`EchoStatus::trial`] says which. Without one, or with one that is refused, there
-    /// is no trial.
-    pub fn start_echo_session(&mut self, candidate: Option<&[u8]>) -> Result<(), EchoStateError> {
+    /// frames had far end in them or one is clearly ahead, the candidate takes over if it put
+    /// out at least its `lead_db` less, and [`EchoStatus::trial`] says which. Without one, or
+    /// with one that is refused, there is no trial.
+    pub fn start_echo_session(
+        &mut self,
+        candidate: Option<EchoCandidate>,
+    ) -> Result<(), EchoStateError> {
         let loaded = self.core.echo.start_session(candidate);
         self.status.publish(self.core.status());
         loaded
@@ -577,10 +580,16 @@ mod tests {
         let (mut second, mut control) = default_chain();
         second.load_echo_preset(&state).unwrap();
         // The control handle sees a session start before any callback runs.
-        second.start_echo_session(Some(&state)).unwrap();
+        let candidate = |state| EchoCandidate {
+            state,
+            lead_db: 0.0,
+        };
+        second.start_echo_session(Some(candidate(&state))).unwrap();
         assert_eq!(control.status().echo.trial, EchoTrial::Running);
         // A state that is refused changes nothing but the trial, which is off.
-        assert!(second.start_echo_session(Some(&state[..1000])).is_err());
+        assert!(second
+            .start_echo_session(Some(candidate(&state[..1000])))
+            .is_err());
         assert_eq!(control.status().echo.trial, EchoTrial::None);
         assert!(second.load_echo_preset(b"not a state").is_err());
         assert!(second.echo_state() == Some(state.clone()));

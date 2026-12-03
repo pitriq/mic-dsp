@@ -61,12 +61,18 @@ const TRIAL_FRAMES: u32 = 200;
 /// headphones recording they stay within 1.3 dB, so there the 2 s decide.
 const TRIAL_CLEAR: f64 = 10.0;
 const TRIAL_CLEAR_FRAMES: u32 = 25;
-/// The other canceller takes over only once it has put out this many times less energy than
-/// the one in use (3 dB). Where both take the echo down to the room's noise, as on headphones,
-/// they end within a dB of each other, and the one in use stays.
-const TRIAL_MARGIN: f64 = 2.0;
 /// The echo's level is measured over this many far-end-only frames at a time: 0.25 s.
 const LEVEL_FRAMES: u32 = 25;
+
+/// A second saved state for a session to try against the canceller in use.
+#[derive(Clone, Copy, Debug)]
+pub struct EchoCandidate<'a> {
+    pub state: &'a [u8],
+    /// How far under the canceller in use, in dB, it has to put out at the end of the trial
+    /// to take over, up to 10 dB: a lead that big ends the trial early, and the candidate
+    /// takes over.
+    pub lead_db: f32,
+}
 
 /// How a session's start with a second saved state went.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -166,6 +172,9 @@ pub(crate) struct Echo {
     /// energy of the reference and of the mic over them.
     level: (u32, f64, f64),
     status: EchoStatus,
+    /// The session's candidate takes over once the canceller in use puts out this many times
+    /// the energy it does: its lead as a ratio.
+    trial_lead: f64,
 }
 
 impl Echo {
@@ -184,6 +193,7 @@ impl Echo {
             was_active: false,
             level: (0, 0.0, 0.0),
             status: EchoStatus::default(),
+            trial_lead: 1.0,
         }
     }
 
@@ -209,14 +219,18 @@ impl Echo {
     /// with one that is refused, the current canceller runs alone.
     ///
     /// Allocates: for the control thread, while no engine runs the chain.
-    pub(crate) fn start_session(&mut self, state: Option<&[u8]>) -> Result<(), aec3::StateError> {
+    pub(crate) fn start_session(
+        &mut self,
+        candidate: Option<EchoCandidate>,
+    ) -> Result<(), aec3::StateError> {
         self.level = (0, 0.0, 0.0);
         self.status.echo_level_db = None;
         self.status.trial = EchoTrial::None;
         self.status.trial_frames = 0;
         self.status.trial_out = [0.0; 2];
-        if let Some(state) = state {
-            self.cancellers[1 - self.current].load(state)?;
+        if let Some(candidate) = candidate {
+            self.cancellers[1 - self.current].load(candidate.state)?;
+            self.trial_lead = 10f64.powf(f64::from(candidate.lead_db) / 10.0);
             self.status.trial = EchoTrial::Running;
         }
         Ok(())
@@ -286,7 +300,7 @@ impl Echo {
                     && (tried_out * TRIAL_CLEAR < kept || kept * TRIAL_CLEAR < tried_out);
                 if clear || status.trial_frames >= TRIAL_FRAMES {
                     // Less came out of the one that took more echo off.
-                    if tried_out * TRIAL_MARGIN < kept {
+                    if tried_out * self.trial_lead < kept {
                         for (i, (x, y)) in frame.iter_mut().zip(&tried).enumerate() {
                             let fade = (i + 1) as f32 / FRAME as f32;
                             *x = (1.0 - fade) * *x + fade * y;
@@ -434,10 +448,17 @@ mod tests {
     }
 
     /// A stage whose current canceller has `current`, and that tries `candidate` against it.
+    /// The candidate takes over on any lead.
     fn loaded(current: &[u8], candidate: Option<&[u8]>) -> Echo {
+        loaded_with(current, candidate, 0.0)
+    }
+
+    /// The same, with the lead the candidate needs to take over.
+    fn loaded_with(current: &[u8], candidate: Option<&[u8]>, lead_db: f32) -> Echo {
         let mut echo = new();
         echo.load(current).unwrap();
-        echo.start_session(candidate).unwrap();
+        echo.start_session(candidate.map(|state| EchoCandidate { state, lead_db }))
+            .unwrap();
         echo
     }
 
@@ -505,21 +526,23 @@ mod tests {
 
     /// A canceller that is not clearly ahead after 0.25 s gets the whole 2 s. Here the one
     /// with the weak echo's state relearns this one-tap echo within the second and ends under
-    /// a dB behind, which is not enough for the other to take over.
+    /// a dB behind: the candidate takes over when it needs no lead, and not when it needs 3 dB.
     #[test]
     fn a_trial_without_a_clear_lead_runs_its_two_seconds() {
         let [strong, weak] = states();
         let (far, mic) = call(6.0, 10, STRONG);
-        let mut echo = loaded(weak, Some(strong));
-        run(&mut echo, &far, &mic);
-        let status = echo.status();
-        assert_eq!(status.trial, EchoTrial::Kept, "{status:?}");
-        assert_eq!(status.trial_frames, TRIAL_FRAMES);
-        let [kept, tried] = status.trial_levels_dbfs().unwrap();
-        assert!(
-            tried < kept && kept < tried + 3.0,
-            "{kept} against {tried} dBFS"
-        );
+        for (lead_db, decided) in [(0.0, EchoTrial::Switched), (3.0, EchoTrial::Kept)] {
+            let mut echo = loaded_with(weak, Some(strong), lead_db);
+            run(&mut echo, &far, &mic);
+            let status = echo.status();
+            assert_eq!(status.trial, decided, "{status:?}");
+            assert_eq!(status.trial_frames, TRIAL_FRAMES);
+            let [kept, tried] = status.trial_levels_dbfs().unwrap();
+            assert!(
+                tried < kept && kept < tried + 3.0,
+                "{kept} against {tried} dBFS"
+            );
+        }
     }
 
     /// Until the trial is decided the output is the current canceller's, the frame that
@@ -651,7 +674,11 @@ mod tests {
         let mut damaged = weak.clone();
         damaged[1000] ^= 1;
         for bad in [&damaged[..], &weak[..weak.len() / 2], b"not a state"] {
-            assert!(echo.start_session(Some(bad)).is_err());
+            let candidate = EchoCandidate {
+                state: bad,
+                lead_db: 0.0,
+            };
+            assert!(echo.start_session(Some(candidate)).is_err());
             assert_eq!(echo.status().trial, EchoTrial::None);
         }
         assert!(echo.load(&damaged).is_err());

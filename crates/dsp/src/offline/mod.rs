@@ -9,7 +9,7 @@ pub use echo::{EchoInput, EchoReport};
 pub use report::{Levels, Report};
 
 use crate::stages::testing;
-use crate::{Chain, Config, EchoTrial, Status, FRAME, SAMPLE_RATE};
+use crate::{Chain, Config, EchoCandidate, EchoTrial, Status, FRAME, SAMPLE_RATE};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -180,7 +180,13 @@ fn time(mono: &[f32], reference: &[f32], state: Option<&[u8]>) -> (Timing, Optio
         .zip(far.chunks_exact(2 * FRAME))
     {
         if state.is_some() && control.status().echo.trial != EchoTrial::Running {
-            chain.start_echo_session(state).expect("a state just saved");
+            let candidate = state.map(|state| EchoCandidate {
+                state,
+                lead_db: 0.0,
+            });
+            chain
+                .start_echo_session(candidate)
+                .expect("a state just saved");
         }
         let start = Instant::now();
         chain.process_with_reference(block, 2, far, 2, &mut out, 2);

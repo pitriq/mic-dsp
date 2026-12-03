@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use dsp::{Chain, EchoStatus, EchoTrial};
+use dsp::{Chain, EchoCandidate, EchoStatus, EchoTrial};
 
 /// On open headphones the echo is at least this far under what plays, in dB, and on speakers
 /// it is closer. The recordings read 54 and 18 (`EchoStatus::echo_level_db`).
@@ -25,6 +25,13 @@ const HEADPHONES_DB: f32 = 30.0;
 /// canceller has left AEC3's initial phase by then, and the echo level is measured.
 const MIN_FAR_FRAMES: u64 = 500;
 const MARKER: &str = "echo-last";
+/// The lead, in dB, a session's candidate state needs to take over from the canceller in use.
+/// The speakers state takes over on any lead: on headphones it takes the leak down to the
+/// room's noise as well as the headphones state does, so it costs nothing there, and on
+/// speakers it is the one that cancels. The headphones state lets a speakers echo through, so
+/// it has to be clearly ahead: on headphones the two end within 3 dB of each other, and a
+/// switch on less is noise.
+const HEADPHONES_LEAD_DB: f32 = 3.0;
 
 /// The setup a saved state was learned in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,6 +61,14 @@ impl Slot {
         match self {
             Slot::Headphones => "headphones",
             Slot::Speakers => "speakers",
+        }
+    }
+
+    /// The lead this setup's state needs to take over in a trial.
+    fn lead_db(self) -> f32 {
+        match self {
+            Slot::Headphones => HEADPHONES_LEAD_DB,
+            Slot::Speakers => 0.0,
         }
     }
 
@@ -115,7 +130,11 @@ impl Session {
         let levels = |switched: bool| {
             echo.trial_levels_dbfs()
                 .map_or(String::new(), |[current, tried]| {
-                    let (won, lost) = if switched { (tried, current) } else { (current, tried) };
+                    let (won, lost) = if switched {
+                        (tried, current)
+                    } else {
+                        (current, tried)
+                    };
                     format!(" ({won:.1} against {lost:.1} dBFS out)")
                 })
         };
@@ -172,8 +191,13 @@ impl Presets {
     /// there is one. Returns that setup.
     pub fn start(&mut self, chain: &mut Chain, current: Option<Slot>) -> Option<Slot> {
         let candidate = current.map(Slot::other).filter(|slot| {
-            self.read(*slot)
-                .is_some_and(|state| self.accepted(*slot, chain.start_echo_session(Some(&state))))
+            self.read(*slot).is_some_and(|state| {
+                let candidate = EchoCandidate {
+                    state: &state,
+                    lead_db: slot.lead_db(),
+                };
+                self.accepted(*slot, chain.start_echo_session(Some(candidate)))
+            })
         });
         if candidate.is_none() {
             // No trial. The session's measurements still start over.

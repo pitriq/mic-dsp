@@ -3,7 +3,7 @@
 //! `assert_no_alloc`.
 
 use assert_no_alloc::{assert_no_alloc, AllocDisabler};
-use dsp::{Chain, Config, EchoTrial};
+use dsp::{Chain, Config, EchoCandidate, EchoTrial};
 
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
@@ -166,7 +166,11 @@ fn a_session_that_tries_two_echo_states_never_allocates() {
     let (strong, weak) = (learned(0.3), learned(0.003));
     let (mut chain, mut control) = dsp::chain(&Config::default());
     chain.load_echo_preset(&weak).unwrap();
-    chain.start_echo_session(Some(&strong)).unwrap();
+    let candidate = |state| EchoCandidate {
+        state,
+        lead_db: 0.0,
+    };
+    chain.start_echo_session(Some(candidate(&strong))).unwrap();
     assert_eq!(control.status().echo.trial, EchoTrial::Running);
 
     let (far, mic) = call(4 * 48_000, 0.3);
@@ -176,7 +180,7 @@ fn a_session_that_tries_two_echo_states_never_allocates() {
     assert!(echo.far_frames > 100);
 
     // The next session on the same chain tries the state that lost against the one in use.
-    chain.start_echo_session(Some(&weak)).unwrap();
+    chain.start_echo_session(Some(candidate(&weak))).unwrap();
     let chain = session(chain, far, mic);
     let echo = control.status().echo;
     assert_eq!(echo.trial, EchoTrial::Kept, "{echo:?}");
